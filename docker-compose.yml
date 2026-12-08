@@ -1,0 +1,21 @@
+services:
+  safety-bouncer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: safety-bouncer
+    ports:
+      - "8000:8000"
+    environment:
+      BOUNCER_API_KEY: "${BOUNCER_API_KEY:-change-me-in-production}"
+      BOUNCER_POLICY_PATH: "/app/rules/policies.yaml"
+      BOUNCER_DB_PATH: "/app/data/bouncer.db"
+      BOUNCER_TARGET_ROUTES: '${BOUNCER_TARGET_ROUTES:-{"billing-api":"https://httpbin.org/post"}}'
+      BOUNCER_APPROVAL_WEBHOOK_URL: "${BOUNCER_APPROVAL_WEBHOOK_URL:-}"
+    volumes:
+      - ./rules:/app/rules:ro
+      - bouncer_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  bouncer_data:

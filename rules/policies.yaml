@@ -1,0 +1,49 @@
+version: 1
+default_decision: ALLOW
+
+actions:
+  refund.create:
+    deny_rules:
+      - name: amount_exceeds_hard_cap
+        field: payload.amount
+        operator: gt
+        value: 5000.0
+        reason: "Single refund exceeds maximum allowed limit of 5000.00"
+
+      - name: hourly_count_exceeds_cap
+        metric: count_last_1h
+        scope: actor_id
+        operator: gt
+        value: 25
+        reason: "Actor exceeded 25 refund actions in the past hour"
+
+      - name: hourly_amount_exceeds_cap
+        metric: sum_amount_last_1h
+        scope: actor_id
+        operator: gt
+        value: 10000.0
+        reason: "Actor exceeded 10000.00 total refund volume in the past hour"
+
+    hold_rules:
+      - name: amount_requires_approval
+        field: payload.amount
+        operator: gt
+        value: 50.0
+        reason: "Refund above 50.00 requires human approval"
+
+      - name: new_recipient_requires_approval
+        field: payload.is_new_recipient
+        operator: eq
+        value: true
+        reason: "Refund to a new recipient requires verification"
+
+      - name: repeated_recipient_refund_1h
+        metric: count_last_1h
+        scope: recipient_id
+        operator: gte
+        value: 2
+        reason: "Recipient already received a refund in the past hour"
+
+    allow_rules:
+      - name: small_known_recipient_auto_allow
+        reason: "Small refund to an existing recipient within velocity and amount limits"
