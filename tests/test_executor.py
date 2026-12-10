@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,110 @@ import pytest
 
 from bouncer.api import create_app
 from bouncer.db import AuditStore
-from bouncer.executor import ActionExecutor
+from bouncer.executor import ActionExecutor, sign_webhook_payload
+from bouncer.models import ActionRequest, ActionStatus, DecisionOutcome, PolicyDecision
+
+
+class _RecordingResponse:
+    def __init__(self, status_code: int = 200, text: str = '{"ok":true}') -> None:
+        self.status_code = status_code
+        self.text = text
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+class _RecordingClient:
+    def __init__(self) -> None:
+        self.requests: list[tuple[str, bytes, dict[str, str]]] = []
+
+    def post(
+        self,
+        url: str,
+        *,
+        json: dict[str, Any] | None = None,
+        content: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> _RecordingResponse:
+        raw = (
+            content
+            if content is not None
+            else __import__("json").dumps(json or {}).encode("utf-8")
+        )
+        self.requests.append((url, raw, dict(headers or {})))
+        return _RecordingResponse(200)
+
+    def close(self) -> None:
+        pass
+
+
+def test_target_auth_headers_attached_on_execution() -> None:
+    client = _RecordingClient()
+    executor = ActionExecutor(
+        target_routes={"billing-api": "https://billing.example.com/refunds"},
+        target_auth_headers={"billing-api": {"Authorization": "Bearer secret-billing-token"}},
+        http_client=client,
+    )
+    req = ActionRequest(
+        request_id="req_auth_1",
+        actor_id="agent_1",
+        action="refund.create",
+        target_system="billing-api",
+        payload={"amount": 20.0},
+        timestamp=datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    decision = PolicyDecision(
+        request_id="req_auth_1",
+        action="refund.create",
+        decision=DecisionOutcome.ALLOW,
+        status=ActionStatus.COMPLETED,
+        matched_rules=[],
+        evaluated_at=datetime(2026, 12, 1, 12, 0, 1, tzinfo=timezone.utc),
+    )
+
+    result = executor.execute_action(req, decision)
+    assert result.executed is True
+    assert len(client.requests) == 1
+    _, _, sent_headers = client.requests[0]
+    assert sent_headers["Authorization"] == "Bearer secret-billing-token"
+    assert sent_headers["Idempotency-Key"] == "req_auth_1"
+
+
+def test_hold_webhook_includes_valid_hmac_signature() -> None:
+    client = _RecordingClient()
+    secret = "whsec_test_secret_key"
+    executor = ActionExecutor(
+        approval_webhook_url="https://hooks.example.com/approvals",
+        webhook_secret=secret,
+        http_client=client,
+    )
+    req = ActionRequest(
+        request_id="req_wh_1",
+        actor_id="agent_1",
+        action="refund.create",
+        target_system="billing-api",
+        payload={"amount": 250.0},
+        timestamp=datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    decision = PolicyDecision(
+        request_id="req_wh_1",
+        action="refund.create",
+        decision=DecisionOutcome.HOLD,
+        status=ActionStatus.PENDING_APPROVAL,
+        matched_rules=[],
+        evaluated_at=datetime(2026, 12, 1, 12, 0, 1, tzinfo=timezone.utc),
+    )
+
+    notif = executor.notify_hold(req, decision)
+    assert notif.sent is True
+    assert len(client.requests) == 1
+    _, raw_body, sent_headers = client.requests[0]
+    expected_sig = sign_webhook_payload(secret, sent_headers["X-Bouncer-Timestamp"], raw_body)
+    assert sent_headers["X-Bouncer-Signature"] == expected_sig
 
 
 def _build_test_client(
