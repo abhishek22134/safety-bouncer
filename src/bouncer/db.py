@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -13,6 +14,22 @@ from .models import (
 )
 
 
+class DuplicateRequestError(Exception):
+    """Raised when a request_id already exists in action_audits."""
+
+
+def canonical_request_fingerprint(request: ActionRequest) -> str:
+    canonical = {
+        "request_id": request.request_id,
+        "actor_id": request.actor_id,
+        "action": request.action,
+        "target_system": request.target_system,
+        "payload": request.payload,
+    }
+    serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS action_audits (
     request_id TEXT PRIMARY KEY,
@@ -23,6 +40,7 @@ CREATE TABLE IF NOT EXISTS action_audits (
     amount REAL,
     request_timestamp TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    request_hash TEXT,
     decision TEXT NOT NULL,
     status TEXT NOT NULL,
     matched_rules_json TEXT NOT NULL,
@@ -47,7 +65,8 @@ CREATE INDEX IF NOT EXISTS idx_audits_status
     ON action_audits (status);
 """
 
-EXECUTION_COLUMNS: dict[str, str] = {
+EXTRA_COLUMNS: dict[str, str] = {
+    "request_hash": "TEXT",
     "executed": "INTEGER NOT NULL DEFAULT 0",
     "execution_target_url": "TEXT",
     "execution_status_code": "INTEGER",
@@ -79,7 +98,7 @@ class AuditStore:
             existing_cols = {
                 row["name"] for row in conn.execute("PRAGMA table_info(action_audits)").fetchall()
             }
-            for col_name, col_def in EXECUTION_COLUMNS.items():
+            for col_name, col_def in EXTRA_COLUMNS.items():
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE action_audits ADD COLUMN {col_name} {col_def}")
 
@@ -164,32 +183,37 @@ class AuditStore:
         recipient_id = str(raw_recipient) if raw_recipient is not None else None
 
         matched_payload = [rule.model_dump(mode="json") for rule in decision.matched_rules]
+        req_hash = canonical_request_fingerprint(request)
 
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO action_audits (
-                    request_id, actor_id, action, target_system,
-                    recipient_id, amount, request_timestamp, payload_json,
-                    decision, status, matched_rules_json, evaluated_at
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO action_audits (
+                        request_id, actor_id, action, target_system,
+                        recipient_id, amount, request_timestamp, payload_json,
+                        request_hash, decision, status, matched_rules_json, evaluated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        request.request_id,
+                        request.actor_id,
+                        request.action,
+                        request.target_system,
+                        recipient_id,
+                        amount,
+                        req_ts.isoformat(),
+                        json.dumps(request.payload),
+                        req_hash,
+                        decision.decision.value,
+                        decision.status.value,
+                        json.dumps(matched_payload),
+                        eval_ts.isoformat(),
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    request.request_id,
-                    request.actor_id,
-                    request.action,
-                    request.target_system,
-                    recipient_id,
-                    amount,
-                    req_ts.isoformat(),
-                    json.dumps(request.payload),
-                    decision.decision.value,
-                    decision.status.value,
-                    json.dumps(matched_payload),
-                    eval_ts.isoformat(),
-                ),
-            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateRequestError(f"Duplicate request_id '{request.request_id}'.") from exc
 
     def record_execution(
         self,

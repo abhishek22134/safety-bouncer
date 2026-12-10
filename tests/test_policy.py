@@ -89,3 +89,67 @@ def test_hourly_velocity_cap_denies_request() -> None:
     assert decision.decision == DecisionOutcome.DENY
     assert decision.status == ActionStatus.BLOCKED
     assert [r.rule_name for r in decision.matched_rules] == ["hourly_count_exceeds_cap"]
+
+def _make_subscription_cancel_request(
+    *,
+    request_id: str = "req_sub_1",
+    actor_id: str = "agent_1",
+    billing_cycle: str = "monthly",
+    remaining_value: float = 49.0,
+    is_locked_contract: bool = False,
+) -> ActionRequest:
+    return ActionRequest(
+        request_id=request_id,
+        actor_id=actor_id,
+        action="subscription.cancel",
+        target_system="billing-api",
+        payload={
+            "subscription_id": "sub_100",
+            "billing_cycle": billing_cycle,
+            "remaining_value": remaining_value,
+            "is_locked_contract": is_locked_contract,
+            "reason": "Customer requested cancellation",
+        },
+        timestamp=datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_standard_monthly_low_value_subscription_cancel_allowed() -> None:
+    engine = PolicyEngine.from_yaml("rules/policies.yaml")
+    req = _make_subscription_cancel_request(billing_cycle="monthly", remaining_value=30.0)
+
+    decision = engine.evaluate(req, ActivitySnapshot())
+
+    assert decision.decision == DecisionOutcome.ALLOW
+    assert decision.status == ActionStatus.COMPLETED
+    assert decision.matched_rules == []
+
+
+def test_annual_or_high_value_subscription_cancel_holds() -> None:
+    engine = PolicyEngine.from_yaml("rules/policies.yaml")
+    req = _make_subscription_cancel_request(billing_cycle="annual", remaining_value=120.0)
+
+    decision = engine.evaluate(req, ActivitySnapshot())
+
+    assert decision.decision == DecisionOutcome.HOLD
+    assert decision.status == ActionStatus.PENDING_APPROVAL
+    assert [r.rule_name for r in decision.matched_rules] == [
+        "annual_plan_cancellation_requires_approval"
+    ]
+
+
+def test_locked_contract_subscription_cancel_denied() -> None:
+    engine = PolicyEngine.from_yaml("rules/policies.yaml")
+    req = _make_subscription_cancel_request(
+        billing_cycle="annual",
+        remaining_value=900.0,
+        is_locked_contract=True,
+    )
+
+    decision = engine.evaluate(req, ActivitySnapshot())
+
+    assert decision.decision == DecisionOutcome.DENY
+    assert decision.status == ActionStatus.BLOCKED
+    assert [r.rule_name for r in decision.matched_rules] == [
+        "enterprise_contract_lock_requires_escalated_override"
+    ]

@@ -9,14 +9,12 @@ actions:
         operator: gt
         value: 5000.0
         reason: "Single refund exceeds maximum allowed limit of 5000.00"
-
       - name: hourly_count_exceeds_cap
         metric: count_last_1h
         scope: actor_id
         operator: gt
         value: 25
         reason: "Actor exceeded 25 refund actions in the past hour"
-
       - name: hourly_amount_exceeds_cap
         metric: sum_amount_last_1h
         scope: actor_id
@@ -30,13 +28,11 @@ actions:
         operator: gt
         value: 50.0
         reason: "Refund above 50.00 requires human approval"
-
       - name: new_recipient_requires_approval
         field: payload.is_new_recipient
         operator: eq
         value: true
         reason: "Refund to a new recipient requires verification"
-
       - name: repeated_recipient_refund_1h
         metric: count_last_1h
         scope: recipient_id
@@ -47,3 +43,23 @@ actions:
     allow_rules:
       - name: small_known_recipient_auto_allow
         reason: "Small refund to an existing recipient within velocity and amount limits"
+
+  subscription.cancel:
+    deny_rules:
+      - name: enterprise_contract_lock_requires_escalated_override
+        field: payload.is_locked_contract
+        operator: eq
+        value: true
+        reason: "Locked contract subscriptions cannot be canceled via standard guardrail"
+    hold_rules:
+      - name: high_remaining_value_requires_approval
+        field: payload.remaining_value
+        operator: gt
+        value: 250
+        reason: "Cancellation with remaining contract value over $250 requires approval"
+      - name: annual_plan_cancellation_requires_approval
+        field: payload.billing_cycle
+        operator: eq
+        value: annual
+        reason: "Annual subscription cancellations require human approval"
+    default_decision: ALLOW

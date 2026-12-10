@@ -1,18 +1,20 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .db import AuditStore
 from .executor import ActionExecutor, ExecutionResult, NotificationResult
 from .models import ActionRequest, ActionStatus, DecisionOutcome, PolicyDecision
 from .policy import PolicyEngine
+from .db import AuditStore, DuplicateRequestError, canonical_request_fingerprint
 
 DEFAULT_POLICY_PATH = Path("rules/policies.yaml")
 DEFAULT_DB_PATH = Path("data/bouncer.db")
@@ -22,6 +24,43 @@ DB_PATH_ENV_VAR = "BOUNCER_DB_PATH"
 TARGET_ROUTES_ENV_VAR = "BOUNCER_TARGET_ROUTES"
 APPROVAL_WEBHOOK_ENV_VAR = "BOUNCER_APPROVAL_WEBHOOK_URL"
 
+def _matches_existing_request(existing: dict[str, Any], incoming: ActionRequest) -> bool:
+    incoming_hash = canonical_request_fingerprint(incoming)
+    stored_hash = existing.get("request_hash")
+    if stored_hash:
+        return hmac.compare_digest(stored_hash, incoming_hash)
+
+    # Fallback for rows created before request_hash existed
+    legacy_canonical = {
+        "request_id": existing["request_id"],
+        "actor_id": existing["actor_id"],
+        "action": existing["action"],
+        "target_system": existing["target_system"],
+        "payload": existing.get("payload") or {},
+    }
+    serialized = json.dumps(legacy_canonical, sort_keys=True, separators=(",", ":"), default=str)
+    legacy_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy_hash, incoming_hash)
+
+
+def _record_to_execution_result(record: dict[str, Any]) -> ExecutionResult | None:
+    if record.get("executed_at") is None and record.get("execution_target_url") is None and record.get("execution_error") is None:
+        return None
+    raw_exec_at = record.get("executed_at")
+    parsed_exec_at = (
+        datetime.fromisoformat(raw_exec_at)
+        if raw_exec_at
+        else datetime.now(timezone.utc)
+    )
+    if parsed_exec_at.tzinfo is None:
+        parsed_exec_at = parsed_exec_at.replace(tzinfo=timezone.utc)
+    return ExecutionResult(
+        executed=bool(record.get("executed", False)),
+        target_url=record.get("execution_target_url"),
+        status_code=record.get("execution_status_code"),
+        error=record.get("execution_error"),
+        executed_at=parsed_exec_at,
+    )
 
 def _load_target_routes_from_env() -> dict[str, str]:
     raw = os.getenv(TARGET_ROUTES_ENV_VAR, "").strip()
@@ -160,15 +199,28 @@ def create_app(
         status_code=201,
         dependencies=[Depends(verify_api_key)],
     )
-    def evaluate_action(action_req: ActionRequest, request: Request) -> EvaluateResponse:
+    def evaluate_action(
+        action_req: ActionRequest,
+        request: Request,
+        response: Response,
+    ) -> EvaluateResponse:
         engine: PolicyEngine = request.app.state.policy_engine
         store: AuditStore = request.app.state.audit_store
         exec_client: ActionExecutor = request.app.state.executor
 
-        if store.get_record(action_req.request_id) is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Duplicate request_id '{action_req.request_id}' already exists in audit log.",
+        existing = store.get_record(action_req.request_id)
+        if existing is not None:
+            if not _matches_existing_request(existing, action_req):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"request_id '{action_req.request_id}' already exists with a different request payload.",
+                )
+            response.status_code = 200
+            return EvaluateResponse(
+                decision=_record_to_policy_decision(existing),
+                record=existing,
+                execution=_record_to_execution_result(existing),
+                notification=None,
             )
 
         raw_recipient = action_req.get_field("payload.recipient_id")
@@ -180,7 +232,23 @@ def create_app(
             reference_time=action_req.timestamp,
         )
         decision = engine.evaluate(action_req, snapshot=snapshot)
-        store.record_evaluation(action_req, decision)
+
+        try:
+            store.record_evaluation(action_req, decision)
+        except DuplicateRequestError:
+            raced = store.get_record(action_req.request_id)
+            if raced is not None and _matches_existing_request(raced, action_req):
+                response.status_code = 200
+                return EvaluateResponse(
+                    decision=_record_to_policy_decision(raced),
+                    record=raced,
+                    execution=_record_to_execution_result(raced),
+                    notification=None,
+                )
+            raise HTTPException(
+                status_code=409,
+                detail=f"Duplicate request_id '{action_req.request_id}' already exists in audit log.",
+            )
 
         execution_result: ExecutionResult | None = None
         notification_result: NotificationResult | None = None
@@ -201,7 +269,7 @@ def create_app(
             execution=execution_result,
             notification=notification_result,
         )
-
+    
     @app.get(
         "/v1/approvals/pending",
         dependencies=[Depends(verify_api_key)],
