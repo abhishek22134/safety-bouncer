@@ -9,12 +9,12 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
+import yaml
 
-from .db import AuditStore
+from .db import AuditStore, DuplicateRequestError, canonical_request_fingerprint
 from .executor import ActionExecutor, ExecutionResult, NotificationResult
 from .models import ActionRequest, ActionStatus, DecisionOutcome, PolicyDecision
-from .policy import PolicyEngine
-from .db import AuditStore, DuplicateRequestError, canonical_request_fingerprint
+from .policy import PolicyEngine, PolicyValidationError
 
 DEFAULT_POLICY_PATH = Path("rules/policies.yaml")
 DEFAULT_DB_PATH = Path("data/bouncer.db")
@@ -23,6 +23,7 @@ POLICY_PATH_ENV_VAR = "BOUNCER_POLICY_PATH"
 DB_PATH_ENV_VAR = "BOUNCER_DB_PATH"
 TARGET_ROUTES_ENV_VAR = "BOUNCER_TARGET_ROUTES"
 APPROVAL_WEBHOOK_ENV_VAR = "BOUNCER_APPROVAL_WEBHOOK_URL"
+
 
 def _matches_existing_request(existing: dict[str, Any], incoming: ActionRequest) -> bool:
     incoming_hash = canonical_request_fingerprint(incoming)
@@ -44,7 +45,11 @@ def _matches_existing_request(existing: dict[str, Any], incoming: ActionRequest)
 
 
 def _record_to_execution_result(record: dict[str, Any]) -> ExecutionResult | None:
-    if record.get("executed_at") is None and record.get("execution_target_url") is None and record.get("execution_error") is None:
+    if (
+        record.get("executed_at") is None
+        and record.get("execution_target_url") is None
+        and record.get("execution_error") is None
+    ):
         return None
     raw_exec_at = record.get("executed_at")
     parsed_exec_at = (
@@ -61,6 +66,7 @@ def _record_to_execution_result(record: dict[str, Any]) -> ExecutionResult | Non
         error=record.get("execution_error"),
         executed_at=parsed_exec_at,
     )
+
 
 def _load_target_routes_from_env() -> dict[str, str]:
     raw = os.getenv(TARGET_ROUTES_ENV_VAR, "").strip()
@@ -166,6 +172,7 @@ def create_app(
         app.state.policy_engine = PolicyEngine.from_yaml(resolved_policy_path)
         app.state.audit_store = AuditStore(db_path=resolved_db_path)
         app.state.api_key = resolved_api_key
+        app.state.policy_path = resolved_policy_path
         app.state.executor = executor or ActionExecutor(
             target_routes=resolved_target_routes,
             approval_webhook_url=resolved_webhook_url,
@@ -269,7 +276,7 @@ def create_app(
             execution=execution_result,
             notification=notification_result,
         )
-    
+
     @app.get(
         "/v1/approvals/pending",
         dependencies=[Depends(verify_api_key)],
@@ -359,6 +366,28 @@ def create_app(
             ),
             request=request,
         )
+
+    @app.post(
+        "/v1/policies/reload",
+        dependencies=[Depends(verify_api_key)],
+    )
+    def reload_policies(request: Request) -> dict[str, Any]:
+        target_path: Path = getattr(request.app.state, "policy_path", resolved_policy_path)
+        try:
+            new_engine = PolicyEngine.from_yaml(target_path)
+        except (OSError, yaml.YAMLError, PolicyValidationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Failed to reload policy from '{target_path}': {exc}",
+            ) from exc
+
+        request.app.state.policy_engine = new_engine
+        return {
+            "status": "reloaded",
+            "policy_path": str(target_path),
+            "policy_version": new_engine.bundle.version,
+            "configured_actions": sorted(new_engine.bundle.actions.keys()),
+        }
 
     return app
 

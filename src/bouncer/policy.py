@@ -18,11 +18,59 @@ from .models import (
 )
 
 
+class PolicyValidationError(ValueError):
+    """Raised when a policy bundle contains invalid or ambiguous rule definitions."""
+
+
+_NUMERIC_OPERATORS = {
+    ComparisonOperator.GT,
+    ComparisonOperator.GTE,
+    ComparisonOperator.LT,
+    ComparisonOperator.LTE,
+}
+
+
+def validate_policy_bundle(bundle: PolicyBundle) -> PolicyBundle:
+    if bundle.version < 1:
+        raise PolicyValidationError("Policy bundle version must be >= 1.")
+
+    for action_name, action_cfg in bundle.actions.items():
+        all_rules = [
+            ("deny", rule) for rule in action_cfg.deny_rules
+        ] + [
+            ("hold", rule) for rule in action_cfg.hold_rules
+        ]
+        for bucket, rule in all_rules:
+            has_field = rule.field is not None
+            has_metric = rule.metric is not None
+
+            if has_field and has_metric:
+                raise PolicyValidationError(
+                    f"Action '{action_name}' {bucket} rule '{rule.name}' cannot specify both 'field' and 'metric'."
+                )
+            if not has_field and not has_metric:
+                raise PolicyValidationError(
+                    f"Action '{action_name}' {bucket} rule '{rule.name}' must specify either 'field' or 'metric'."
+                )
+            if has_metric and rule.scope is None:
+                raise PolicyValidationError(
+                    f"Action '{action_name}' {bucket} rule '{rule.name}' using metric '{rule.metric}' requires 'scope'."
+                )
+            if rule.operator in _NUMERIC_OPERATORS:
+                if isinstance(rule.value, bool) or not isinstance(rule.value, (int, float)):
+                    raise PolicyValidationError(
+                        f"Action '{action_name}' {bucket} rule '{rule.name}' uses numeric operator '{rule.operator.value}' with non-numeric value {rule.value!r}."
+                    )
+
+    return bundle
+
+
 def load_policy_bundle(path: str | Path) -> PolicyBundle:
     policy_path = Path(path)
     with policy_path.open("r", encoding="utf-8") as handle:
         raw_data = yaml.safe_load(handle) or {}
-    return PolicyBundle.model_validate(raw_data)
+    bundle = PolicyBundle.model_validate(raw_data)
+    return validate_policy_bundle(bundle)
 
 
 def _compare(actual: Any, operator: ComparisonOperator, expected: Any) -> bool:

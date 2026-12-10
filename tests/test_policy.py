@@ -6,7 +6,140 @@ from bouncer.models import (
     DecisionOutcome,
 )
 from bouncer.policy import PolicyEngine
+from pathlib import Path
+from fastapi.testclient import TestClient
 
+from bouncer.api import create_app
+from bouncer.executor import ActionExecutor
+
+
+def _refund_req(request_id: str, amount: float = 75.0) -> dict:
+    return {
+        "request_id": request_id,
+        "actor_id": "agent_1",
+        "action": "refund.create",
+        "target_system": "billing-api",
+        "payload": {
+            "amount": amount,
+            "currency": "USD",
+            "recipient_id": "cust_100",
+            "is_new_recipient": False,
+            "reason": "Reload test",
+        },
+    }
+
+
+def test_hot_reload_updates_policy_without_restart(tmp_path: Path):
+    policy_file = tmp_path / "policies.yaml"
+    policy_file.write_text(
+        """version: 1
+default_decision: ALLOW
+actions:
+  refund.create:
+    deny_rules: []
+    hold_rules:
+      - name: amount_requires_approval
+        field: payload.amount
+        operator: gt
+        value: 50.0
+        reason: "Over 50 holds"
+""",
+        encoding="utf-8",
+    )
+
+    executor = ActionExecutor(target_routes={})
+    app = create_app(
+        policy_path=policy_file,
+        db_path=tmp_path / "bouncer.db",
+        executor=executor,
+        api_key="test-key",
+    )
+    headers = {"X-API-Key": "test-key"}
+
+    with TestClient(app) as client:
+        first = client.post("/v1/actions/evaluate", json=_refund_req("r1", 75.0), headers=headers)
+        assert first.status_code == 201
+        assert first.json()["decision"]["decision"] == "HOLD"
+
+        # Raise threshold to 200.0 and reload live
+        policy_file.write_text(
+            """version: 2
+default_decision: ALLOW
+actions:
+  refund.create:
+    deny_rules: []
+    hold_rules:
+      - name: amount_requires_approval
+        field: payload.amount
+        operator: gt
+        value: 200.0
+        reason: "Over 200 holds"
+""",
+            encoding="utf-8",
+        )
+        reloaded = client.post("/v1/policies/reload", headers=headers)
+        assert reloaded.status_code == 200
+        assert reloaded.json()["policy_version"] == 2
+
+        second = client.post("/v1/actions/evaluate", json=_refund_req("r2", 75.0), headers=headers)
+        assert second.status_code == 201
+        assert second.json()["decision"]["decision"] == "ALLOW"
+
+
+def test_invalid_reload_preserves_existing_policy(tmp_path: Path):
+    policy_file = tmp_path / "policies.yaml"
+    policy_file.write_text(
+        """version: 1
+default_decision: ALLOW
+actions:
+  refund.create:
+    deny_rules: []
+    hold_rules:
+      - name: amount_requires_approval
+        field: payload.amount
+        operator: gt
+        value: 50.0
+        reason: "Over 50 holds"
+""",
+        encoding="utf-8",
+    )
+
+    executor = ActionExecutor(target_routes={})
+    app = create_app(
+        policy_path=policy_file,
+        db_path=tmp_path / "bouncer.db",
+        executor=executor,
+        api_key="test-key",
+    )
+    headers = {"X-API-Key": "test-key"}
+
+    with TestClient(app) as client:
+        # Write invalid policy (both field and metric set)
+        policy_file.write_text(
+            """version: 2
+default_decision: ALLOW
+actions:
+  refund.create:
+    deny_rules: []
+    hold_rules:
+      - name: broken_rule
+        field: payload.amount
+        metric: count_last_1h
+        scope: actor_id
+        operator: gt
+        value: 5
+        reason: "Invalid rule"
+""",
+            encoding="utf-8",
+        )
+
+        bad_reload = client.post("/v1/policies/reload", headers=headers)
+        assert bad_reload.status_code == 422
+
+        # Existing v1 policy should still be active
+        check = client.post("/v1/actions/evaluate", json=_refund_req("r_still_v1", 75.0), headers=headers)
+        assert check.status_code == 201
+        assert check.json()["decision"]["decision"] == "HOLD"
 
 def _make_request(
     *,
